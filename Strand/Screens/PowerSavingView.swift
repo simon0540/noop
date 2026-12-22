@@ -20,10 +20,15 @@ struct PowerSavingView: View {
     @AppStorage(PuffinExperiment.pauseHrvDisabledKey) private var pauseHrvDisabled = false
     @AppStorage(PuffinExperiment.lowRefreshKey) private var lowRefreshEnabled = false
 
+    @AppStorage(LinkSavingSettings.intervalKey) private var syncIntervalHours = 0
+    @AppStorage(LinkSavingSettings.pausedKey) private var dataPaused = false
+    @AppStorage(LinkSavingSettings.bluetoothOffKey) private var bluetoothOff = false
+
     var body: some View {
         ScreenScaffold(title: "Power saving",
                        subtitle: "Ease the load on your strap when its battery is running low.") {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
+                linkCard
                 NoopCard {
                     VStack(alignment: .leading, spacing: 16) {
                         Text("Power saving").strandOverline()
@@ -82,24 +87,90 @@ struct PowerSavingView: View {
                                 .foregroundStyle(StrandPalette.textTertiary)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            rowDivider
                             // Low refresh: a sub-option that applies at ANY charge, not just below the threshold.
-                            Toggle(isOn: $lowRefreshEnabled) {
-                                Text("Low refresh")
-                                    .font(StrandFont.subhead)
-                                    .foregroundStyle(StrandPalette.textPrimary)
+                            // Hidden once a sync interval is chosen above, which replaces it.
+                            if syncIntervalHours == 0 {
+                                rowDivider
+                                Toggle(isOn: $lowRefreshEnabled) {
+                                    Text("Low refresh")
+                                        .font(StrandFont.subhead)
+                                        .foregroundStyle(StrandPalette.textPrimary)
+                                }
+                                .toggleStyle(.switch)
+                                .tint(StrandPalette.accent)
+                                .onChangeCompat(of: lowRefreshEnabled) { _ in model.applyPowerSaving() }
+                                Text("Sync in the background every hour instead of every 15 minutes, whatever the strap's charge — fewer reconnections is the biggest saving on a WHOOP 4.0. Nothing is lost: the strap banks everything and hands it over in larger batches. Pull to sync still runs straight away, and live heart rate is untouched.")
+                                    .font(StrandFont.caption)
+                                    .foregroundStyle(StrandPalette.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .toggleStyle(.switch)
-                            .tint(StrandPalette.accent)
-                            .onChangeCompat(of: lowRefreshEnabled) { _ in model.applyPowerSaving() }
-                            Text("Sync in the background every hour instead of every 15 minutes, whatever the strap's charge — fewer reconnections is the biggest saving on a WHOOP 4.0. Nothing is lost: the strap banks everything and hands it over in larger batches. Pull to sync still runs straight away, and live heart rate is untouched.")
-                                .font(StrandFont.caption)
-                                .foregroundStyle(StrandPalette.textTertiary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// The phone-battery settings: how often NOOP syncs, whether anything flows, whether there is a link.
+    private var linkCard: some View {
+        NoopCard {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Strap connection").strandOverline()
+
+                HStack {
+                    Text("Sync interval")
+                        .font(StrandFont.subhead)
+                        .foregroundStyle(StrandPalette.textPrimary)
+                    Spacer()
+                    Picker("Sync interval", selection: $syncIntervalHours) {
+                        ForEach(LinkSavingSettings.intervalChoices, id: \.self) { hours in
+                            Text(intervalLabel(hours)).tag(hours)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .tint(StrandPalette.accent)
+                    .onChangeCompat(of: syncIntervalHours) { _ in model.applyLinkSaving() }
+                }
+                caption("With an interval set, NOOP syncs about that often and live heart rate stays off in between. iOS can delay a sync. Sleep and recovery appear after the next sync, or right away when you tap Sync now.")
+
+                rowDivider
+                linkToggle("Pause data transfer", isOn: $dataPaused)
+                caption("The strap stays connected, but live heart rate and automatic syncs stop. Sync now still works.")
+
+                rowDivider
+                linkToggle("Turn off strap Bluetooth", isOn: $bluetoothOff)
+                caption("NOOP disconnects your WHOOP and does not reconnect until you switch this off again. An alarm already set on the strap stays there, but changes to it do not reach the strap.")
+
+                rowDivider
+                caption("The strap keeps about 14 days on its own, so do not leave it paused or disconnected for longer. While the strap is connected, starting a workout turns live heart rate on until it ends.")
+            }
+        }
+    }
+
+    private func linkToggle(_ title: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title)
+                .font(StrandFont.subhead)
+                .foregroundStyle(StrandPalette.textPrimary)
+        }
+        .toggleStyle(.switch)
+        .tint(StrandPalette.accent)
+        .onChangeCompat(of: isOn.wrappedValue) { _ in model.applyLinkSaving() }
+    }
+
+    private func caption(_ text: LocalizedStringKey) -> some View {
+        Text(text)
+            .font(StrandFont.caption)
+            .foregroundStyle(StrandPalette.textTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func intervalLabel(_ hours: Int) -> String {
+        switch hours {
+        case 0: return String(localized: "Standard")
+        case 1: return String(localized: "Every hour")
+        default: return String(localized: "Every \(hours) hours")
         }
     }
 

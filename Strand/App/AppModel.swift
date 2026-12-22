@@ -434,6 +434,9 @@ final class AppModel: ObservableObject {
         // Rehydrate a manual workout that was in flight when iOS killed the app, so it can still be ended
         // + saved on relaunch (#529). Restored here alongside the other UserDefaults-backed state.
         rehydrateActiveWorkout()
+        $activeWorkout.map { $0 != nil }.removeDuplicates().sink { [weak self] active in
+            self?.setTraining(.workout, active: active)
+        }.store(in: &hrCancellables)
 
         AppModel.shared = self   // publish for App Intents (Shortcuts) , see the static above (#42)
 
@@ -558,6 +561,19 @@ final class AppModel: ObservableObject {
         ble.setPauseCaptureOnPowerSave(on && PuffinExperiment.pauseHrvOnPowerSaveEnabled,
                                        thresholdPct: PuffinExperiment.powerSavingBatteryPct)
     }
+
+    /// Push the stored link settings (sync interval, data pause, strap Bluetooth) to the BLE manager.
+    func applyLinkSaving() { ble.setLinkSaving(.load()) }
+
+    /// What can keep live heart rate running while link saving holds it off.
+    enum TrainingKind { case workout, liveSession, gymSession }
+    private var activeTraining: Set<TrainingKind> = []
+
+    func setTraining(_ kind: TrainingKind, active: Bool) {
+        if active { activeTraining.insert(kind) } else { activeTraining.remove(kind) }
+        ble.setWorkoutWantsStreams(!activeTraining.isEmpty)
+    }
+
     /// #2117: resolve what this device has banked versus what its unit policy can score, and hand the
     /// facts to `LiveState` so every Test Centre export carries the universal `rrTransport` line.
     ///
@@ -1683,6 +1699,8 @@ final class AppModel: ObservableObject {
     /// staleness window. The window is its own connectivity test. Kotlin twin: `StaleBatteryWorker`.
     @MainActor
     func checkStrapNotSeen() async {
+        // Hours without a reading are the user's own choice here, not a missing strap.
+        guard !ble.linkSaving.isActive else { return }
         guard let last = await repo.latestBattery() else { return }
         BatteryNotifier.onStrapNotSeen(
             lastSocPct: last.soc.map { Int($0.rounded()) },

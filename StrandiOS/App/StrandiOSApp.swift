@@ -131,6 +131,7 @@ struct StrandiOSApp: App {
         // Before any view or publisher exists: the first push to the Lock Screen banner must find the
         // session already running, or it ends the banner iOS kept alive across the restart.
         liftSession.resumeSaved()
+        model.setTraining(.gymSession, active: liftSession.isActive)
         // #1538: a strap offload completes while the app is BACKGROUNDED — it stays alive as a
         // bluetooth-central to receive it — and the re-score it triggers took nearly eight minutes on the
         // reporter's install, far longer than that wake survives. The pass is all-or-nothing, so being
@@ -147,6 +148,7 @@ struct StrandiOSApp: App {
         // makes false. Registered unconditionally and re-armed from inside its own handler.
         StaleBatteryBackgroundScheduler.register(perform: { [weak model] in
             await model?.checkStrapNotSeen()
+            model?.ble.syncIfDueInBackground()
         })
         StaleBatteryBackgroundScheduler.schedule()
         let bridge = HealthKitBridge(
@@ -255,7 +257,10 @@ struct StrandiOSApp: App {
                 // a stage, typed numbers, a rest's end — and the heart rate above; the controller decides
                 // what is worth pushing, and the banner's clocks tick on their own. A strap step is pushed
                 // at once, with its light-up alert, below.
-                .onReceive(liftSession.changesSettled) { _ in pushLiftActivity() }
+                .onReceive(liftSession.changesSettled) { _ in
+                    pushLiftActivity()
+                    model.setTraining(.gymSession, active: liftSession.isActive)
+                }
                 // A strap double-tap lights the Lock Screen on the step it took.
                 .onReceive(liftSession.strapStepTaken) { _ in pushLiftActivity(alert: true) }
                 // #911/#759: republish the Home/Lock-Screen widget whenever the dashboard caches actually

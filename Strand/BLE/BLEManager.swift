@@ -803,6 +803,22 @@ public final class BLEManager: NSObject, ObservableObject {
     /// preference intent; the effective want is window-gated through `continuousCaptureWantsNow()` when
     /// "overnight only" is on, re-derived at every arm site.
     private var keepRealtimeForData = false
+    /// The user's phone-battery choices for this link. Loaded before the central exists, so a switched-off
+    /// strap is never connected in the gap before the app model wires up.
+    private(set) var linkSaving = LinkSavingSettings.load()
+    /// A workout, live session or gym session is running and needs live heart rate.
+    private var workoutWantsStreams = false
+    /// The streams were switched off on THIS link. Cleared on disconnect, since the strap forgets too.
+    private var streamsHeldOff = false
+    /// The sync chain now running began with the user's own request.
+    private var syncChainIsManual = false
+    /// One log line per held-back stretch, not one per strap event.
+    private var linkSavingHoldLogged = false
+    #if os(iOS)
+    private var linkSavingSyncAssertion: UIBackgroundTaskIdentifier = .invalid
+    #endif
+    /// Whether link saving currently keeps the live streams off.
+    private var holdsStreamsOff: Bool { linkSaving.holdsStreamsOff(workoutActive: workoutWantsStreams) }
     /// #477 battery (parity with Android): STRAP battery-% at/below which the periodic offload cadence
     /// stretches to `lowBatteryBackfillIntervalSeconds` (0 = off), and at/below which the background
     /// continuous-HRV stream is released. Both key off the STRAP's charge (not the phone's), and both are
@@ -1661,6 +1677,12 @@ public final class BLEManager: NSObject, ObservableObject {
         // the GET_CLOCK correlation flow untouched. Re-applied after bootstrapStore builds the
         // collector so whichever runs last wins.
         configureCollectorFamily()
+        // After the family setup, which the Add-a-WHOOP scan relies on; before anything reaches the radio.
+        guard !linkSaving.bluetoothOff else {
+            intentionalDisconnect = true
+            log("Not connecting the WHOOP: strap Bluetooth is turned off under Power saving")
+            return
+        }
         guard central.state == .poweredOn else {
             log("Bluetooth not powered on (state=\(central.state.rawValue)); cannot scan yet")
             return
@@ -2087,6 +2109,13 @@ public final class BLEManager: NSObject, ObservableObject {
     /// says which path tried. Logged only on the transition into blocking, so a rotation timer cannot
     /// flood the log.
     private func whoopConnectAllowed(_ reason: String) -> Bool {
+        if linkSaving.bluetoothOff {
+            if lastBlockedConnectReason != reason {
+                lastBlockedConnectReason = reason
+                log("Not connecting the WHOOP (\(reason)): strap Bluetooth is turned off under Power saving")
+            }
+            return false
+        }
         if whoopIsActiveDevice { return true }
         // The flag is a CACHE of a registry fact, and the registry is the authority. Re-validate before
         // refusing, so the gate can never latch: it is set from the coordinator's stop/start closures and
@@ -2706,6 +2735,7 @@ public final class BLEManager: NSObject, ObservableObject {
         backfillTimeout?.cancel()
         backfillTimeout = nil
         backfillFrameQueue.removeAll()
+        noteLinkSavingSyncEnded(reason: reason)
         log("Backfill: session ended — reason=\(reason)"
             + BLEManager.sessionEndedOutcome(reason: reason,
                                              bankedRows: (backfiller?.sessionRowsPersisted ?? 0) > 0))
@@ -3261,6 +3291,11 @@ public final class BLEManager: NSObject, ObservableObject {
     /// on disappear so it does not permanently compete with historical offload.
     public func startRealtime() {
         screenWantsRealtime = true
+        // Remembered, not armed: `applyStreamHold` calls this again once streams are allowed.
+        guard !holdsStreamsOff else {
+            log("Live heart rate stays off (Power saving)")
+            return
+        }
         state.liveFeedActive = true   // drives the menu-bar Start/Stop label off the real intent
         // The user explicitly (re-)asked for the full stream by opening Live / tapping Start HR — give the
         // heavy R10/R11 burst another chance even if a prior marginal-radio fallback had tripped. If the
@@ -3295,6 +3330,112 @@ public final class BLEManager: NSObject, ObservableObject {
     public func setKeepRealtimeForData(_ keep: Bool) {
         keepRealtimeForData = keep
         reconcileRealtime()
+    }
+
+    // MARK: - Link saving (Power saving → Strap connection)
+
+    /// Apply the user's link settings now. A no-op when nothing changed.
+    func setLinkSaving(_ new: LinkSavingSettings) {
+        let old = linkSaving
+        guard new != old else { return }
+        linkSaving = new
+        linkSavingHoldLogged = false
+        lastBlockedConnectReason = nil
+        log("Power saving: strap Bluetooth \(new.bluetoothOff ? "off" : "on"), data transfer \(new.paused ? "paused" : "on"), sync \(new.intervalHours > 0 ? "every \(new.intervalHours) h" : "standard")")
+        if new.bluetoothOff {
+            if !old.bluetoothOff { disconnect() }
+            return
+        }
+        if old.bluetoothOff {
+            connectFromSystem()   // gated on a WHOOP being the active device; the handshake applies the rest
+            return
+        }
+        applyStreamHold()
+        guard state.connected else { return }
+        startBackfillTimer()
+        if new.intervalHours > 0 || old.paused { requestSync(.periodic) }
+    }
+
+    /// A workout started or the last one ended. Live heart rate runs for its duration.
+    func setWorkoutWantsStreams(_ wants: Bool) {
+        guard workoutWantsStreams != wants else { return }
+        workoutWantsStreams = wants
+        applyStreamHold()
+    }
+
+    /// The background refresh asks here: with streams off, nothing else wakes a suspended app on a schedule.
+    func syncIfDueInBackground() {
+        guard linkSaving.intervalHours > 0 else { return }
+        requestSync(.periodic)
+    }
+
+    /// Bring this link's streams in line with `holdsStreamsOff`. Idempotent. The command, event and data
+    /// channels stay subscribed: they are silent without a stream, and strap events are what wake the app.
+    private func applyStreamHold() {
+        guard state.connected, state.bonded, let p = peripheral, p.state == .connected else { return }
+        if holdsStreamsOff {
+            guard !streamsHeldOff else { return }
+            streamsHeldOff = true
+            keepAliveTimer?.cancel()
+            keepAliveTimer = nil
+            if let hr = heartRateCharacteristic { p.setNotifyValue(false, for: hr) }
+            // Sent outright, not on an edge: a previous process may have left the stream armed.
+            wantsRealtime = false
+            realtimeArmed = false
+            state.liveFeedActive = false
+            if selectedModel.deviceFamily == .whoop4 { send(.sendR10R11Realtime, payload: [0x00]) }
+            if didBond { send(.toggleRealtimeHR, payload: [0x00]) }
+            log("Power saving: live heart rate off, strap stays connected")
+        } else if streamsHeldOff {
+            streamsHeldOff = false
+            lastDataAt = Date()   // the silence so far was ours, not a stall
+            log("Power saving: live heart rate allowed again")
+            if screenWantsRealtime {
+                startRealtime()
+            } else {
+                enableLiveNotifications(reason: "link saving off")
+                reconcileRealtime()
+            }
+            startKeepAlive()
+        }
+    }
+
+    /// When a sync last finished on the connected strap. Per strap, so one strap's sync cannot hold back
+    /// another's.
+    private var linkSavingLastSyncKey: String {
+        "noopLinkLastSyncAt." + (peripheral?.identifier.uuidString ?? "none")
+    }
+    private var linkSavingLastSyncAt: TimeInterval? {
+        UserDefaults.standard.object(forKey: linkSavingLastSyncKey) as? Double
+    }
+
+    /// Start the interval over once a sync really finished. A 4.0 often ends a good sync on the idle timeout,
+    /// and a 5/MG without history always does, so those count; a 4.0 that sent nothing is tried again.
+    private func noteLinkSavingSyncEnded(reason: String) {
+        endLinkSavingSyncAssertion()
+        let finished = reason == "HISTORY_COMPLETE"
+            || (reason == "timeout" && (selectedModel.deviceFamily == .whoop5
+                                        || (backfiller?.sessionRowsPersisted ?? 0) > 0))
+        if finished { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: linkSavingLastSyncKey) }
+        if linkSaving.intervalHours > 0, state.connected { startBackfillTimer() }
+    }
+
+    /// With streams off the app is normally suspended, so ask iOS for time while a sync gets going.
+    private func beginLinkSavingSyncAssertion() {
+        #if os(iOS)
+        guard holdsStreamsOff, linkSavingSyncAssertion == .invalid else { return }
+        linkSavingSyncAssertion = UIApplication.shared.beginBackgroundTask(withName: "link-saving-sync") { [weak self] in
+            MainActor.assumeIsolated { self?.endLinkSavingSyncAssertion() }
+        }
+        #endif
+    }
+
+    private func endLinkSavingSyncAssertion() {
+        #if os(iOS)
+        guard linkSavingSyncAssertion != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(linkSavingSyncAssertion)
+        linkSavingSyncAssertion = .invalid
+        #endif
     }
 
     /// #477 (Settings): battery-% at/below which the offload cadence stretches while discharging (0 = off).
@@ -3338,6 +3479,11 @@ public final class BLEManager: NSObject, ObservableObject {
     /// tracker's quietThreshold is 2) and at a fixed 45-min floor that stacks with it. Twin of Android
     /// `nextBackfillDelayMs`. Resets with `whoop5EmptyOffload` on disconnect (a fresh connect re-probes).
     private func nextBackfillInterval() -> Int {
+        if linkSaving.intervalHours > 0 {
+            // Due already means the last try did not finish, so wait out the retry gap.
+            let wait = linkSaving.secondsUntilDue(now: Date().timeIntervalSince1970, lastSyncAt: linkSavingLastSyncAt)
+            return Int((wait > 0 ? wait : LinkSavingSettings.retrySeconds).rounded(.up))
+        }
         // Low refresh moves the BASE the other levers stretch from; each one composes with `max`, so the
         // cadence can only get quieter, never faster than the user asked for.
         let base = BLEManager.baseBackfillInterval(lowRefresh: lowRefreshMode)
@@ -3397,7 +3543,7 @@ public final class BLEManager: NSObject, ObservableObject {
     /// framing); otherwise the want is remembered and the post-bond branch arms it. Mirrors the Android
     /// `reconcileRealtime`.
     private func reconcileRealtime() {
-        let want = screenWantsRealtime || continuousCaptureWantsNow()
+        let want = !holdsStreamsOff && (screenWantsRealtime || continuousCaptureWantsNow())
         wantsRealtime = want   // keep-alive + post-bond arm-on-connect read this derived value
         guard want != realtimeArmed else { return }                      // no edge — nothing to send
         guard selectedModel.deviceFamily == .whoop4 || state.bonded else { return }   // can't reach the strap yet
@@ -4717,6 +4863,13 @@ public final class BLEManager: NSObject, ObservableObject {
 
     private func startKeepAlive() {
         keepAliveTimer?.cancel()
+        // A link with its streams off is silent by design. The tick would read that as a stall and bounce it,
+        // so it does not run; a real link loss still arrives as a CoreBluetooth disconnect.
+        if holdsStreamsOff {
+            keepAliveTimer = nil
+            applyStreamHold()
+            return
+        }
         let s = BLEManager.keepAliveIntervalSeconds
         let t = DispatchSource.makeTimerSource(queue: .main)
         // Kept EXACT (no leeway): this tick isn't just a liveness check — `keepAliveFire` re-arms the
@@ -4805,7 +4958,7 @@ public final class BLEManager: NSObject, ObservableObject {
         // the false→true edge. Ticks with no transition cost one predicate evaluation. This runs BEFORE
         // the WHOOP4-only guard below so a 5/MG stream also disarms/re-arms on the window edges (send()
         // routes the 5/MG toggle and drops the WHOOP4-framed R10/R11 stop for it).
-        let captureWantNow = screenWantsRealtime || continuousCaptureWantsNow()
+        let captureWantNow = !holdsStreamsOff && (screenWantsRealtime || continuousCaptureWantsNow())
         if wantsRealtime != captureWantNow, keepRealtimeForData, !screenWantsRealtime {
             if captureWantNow {
                 log("Continuous HRV: overnight window opened; arming the realtime stream (#927)")
@@ -4861,6 +5014,7 @@ public final class BLEManager: NSObject, ObservableObject {
 
     private func startBackfillTimer() {
         backfillTimer?.cancel()
+        guard !linkSaving.paused else { backfillTimer = nil; return }
         // #477: one-shot, re-armed by triggerPeriodicBackfill() with a fresh (battery-adaptive) interval
         // each tick — so the cadence can stretch/relax as power state changes (was a fixed repeating timer).
         let interval = nextBackfillInterval()
@@ -4880,6 +5034,14 @@ public final class BLEManager: NSObject, ObservableObject {
             connected: state.connected, bonded: state.bonded, backfilling: backfilling) else { return }
         let now = Date().timeIntervalSince1970
         let last = UserDefaults.standard.object(forKey: BLEManager.backfillLastAtKey) as? Double
+        guard linkSaving.allows(trigger, now: now, lastSyncAt: linkSavingLastSyncAt, lastAttemptAt: last,
+                                continuesManualSync: syncChainIsManual) else {
+            if !linkSavingHoldLogged {
+                linkSavingHoldLogged = true
+                log("Backfill: \(trigger) held back by Power saving (\(linkSaving.paused ? "data transfer paused" : "every \(linkSaving.intervalHours) h"))")
+            }
+            return
+        }
         // #160: a future-dated-clock strap's recurring automatic offloads (#928/#1012) are near-useless
         // AND each ~60s session blocks the WHOOP4 realtime-HR keep-alive re-arm (guard !backfilling), so
         // live HR lapses. Feed the already-tracked future-dated signal into BackfillPolicy, which SKIPS
@@ -4894,7 +5056,13 @@ public final class BLEManager: NSObject, ObservableObject {
             log("Backfill: \(trigger) skipped (rate-limited; last \(last.map { Int(now - $0) } ?? -1)s ago)")
             return
         }
+        // A 5/MG reports its battery only when read, and the keep-alive that normally does so is off. A 4.0
+        // sends battery events by itself.
+        if holdsStreamsOff, trigger != .autoContinue, selectedModel.deviceFamily == .whoop5 { refreshBattery() }
         if beginBackfill() {
+            if trigger != .autoContinue { syncChainIsManual = trigger == .manual }
+            linkSavingHoldLogged = false
+            beginLinkSavingSyncAssertion()
             UserDefaults.standard.set(now, forKey: BLEManager.backfillLastAtKey)
         }
     }
@@ -5104,7 +5272,8 @@ public final class BLEManager: NSObject, ObservableObject {
             cmdNotifyCharacteristic,
             eventNotifyCharacteristic,
             dataNotifyCharacteristic,
-            heartRateCharacteristic,
+            // Only once the link counts as established: on a 5/MG the first heart-rate packet is what does that.
+            holdsStreamsOff && state.bonded ? nil : heartRateCharacteristic,
             batteryCharacteristic,
         ].compactMap { $0 }
         // #613: normally skip already-notifying chars (requestNotify would just log "already active" on
@@ -5776,6 +5945,13 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
         }
         // Bootstrap the async store once on first poweredOn (idempotent if already set).
         Task { @MainActor in await bootstrapStore() }
+        if linkSaving.bluetoothOff {
+            // iOS hands a relaunched app its old link or pending connect back; let go of it.
+            intentionalDisconnect = true
+            if let p = restoredPeripheral { central.cancelPeripheralConnection(p) }
+            log("Strap Bluetooth is turned off under Power saving — staying disconnected")
+            return
+        }
         if let p = restoredPeripheral {
             log("poweredOn with restored peripheral — reconnecting \(p.identifier)")
             if p.state != .connected {
@@ -5884,6 +6060,11 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         cancelScanFallback()
         cancelPendingConnectProbe()   // #730: the connect resolved; no pending-connect log needed
+        // A connect that completed just as the user switched the strap off.
+        guard !linkSaving.bluetoothOff else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         failedConnectAttempts = 0   // a successful connect clears the reconnect backoff (#414)
         // #1809: this link's inbound tally starts empty; the epitaph on disconnect reports exactly what
         // arrived between here and there.
@@ -6293,6 +6474,8 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
         backfillTimer = nil
         keepAliveTimer?.cancel()
         keepAliveTimer = nil
+        streamsHeldOff = false
+        endLinkSavingSyncAssertion()
         resetCharacteristics()
         // Best-effort, fire-and-forget: nothing below depends on this write completing, and the
         // recorder keeps writing the same session file after reconnect (#652: encode+write off-main).
@@ -6424,6 +6607,12 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
         self.restoredPeripheral = p
         p.delegate = self
         resetCharacteristics()
+        if linkSaving.bluetoothOff {
+            intentionalDisconnect = true
+            if central.state == .poweredOn { central.cancelPeripheralConnection(p) }
+            log("Restore: strap Bluetooth is turned off under Power saving — not resuming the link")
+            return
+        }
         // Re-derive the inbound-decode family from the persisted model. connect()/startScan() set the
         // reassembler + router family, but NEITHER runs on the restore path — so without this a restored
         // WHOOP 5/MG would decode its puffin notify frames with the default .whoop4 framing (different
@@ -6848,7 +7037,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
             // #927: RE-DERIVE the want at arm time, never the precomputed `wantsRealtime`: that value can
             // be up to a keep-alive tick (30 s) stale, and a reconnect just OUTSIDE the overnight window
             // would re-arm the flood from it and stay armed until the next tick.
-            let realtimeWantNow = screenWantsRealtime || continuousCaptureWantsNow()
+            let realtimeWantNow = !holdsStreamsOff && (screenWantsRealtime || continuousCaptureWantsNow())
             wantsRealtime = realtimeWantNow
             if realtimeWantNow && !whoop5RealtimeArmed {
                 whoop5RealtimeArmed = true
@@ -6967,7 +7156,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
         // #927: RE-DERIVE the want at arm time (same reasoning as the 5/MG branch above): a reconnect
         // outside the overnight window must not arm the flood from a stale precomputed `wantsRealtime`
         // (up to a keep-alive tick stale); the keep-alive would then hold it armed for another 30 s.
-        let realtimeWantNow = screenWantsRealtime || continuousCaptureWantsNow()
+        let realtimeWantNow = !holdsStreamsOff && (screenWantsRealtime || continuousCaptureWantsNow())
         wantsRealtime = realtimeWantNow
         if realtimeWantNow {
             if standardHRFallback {
@@ -7231,6 +7420,8 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
                 // and this also covers an unbonded 5/MG that has not latched yet.
                 startKeepAlive()
             }
+            // Covers every way the subscription can come back (discovery, restore, a confirm landing late).
+            if holdsStreamsOff, state.bonded { peripheral.setNotifyValue(false, for: characteristic) }
         case BLEManager.batteryChar:
             // 0x2A19 = percent — 5/MG ONLY. The WHOOP 4.0's 0x2A19 is a stub constant 100 (real value =
             // GET_BATTERY_LEVEL response, u16/10) and it's subscribed, so an unsolicited stub

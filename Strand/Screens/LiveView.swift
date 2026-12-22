@@ -107,12 +107,17 @@ struct LiveView: View {
     /// the Session console and is only enabled while bonded (the reading needs the live R-R stream).
     @State private var showHRVSnapshot = false
 
+    @AppStorage(LinkSavingSettings.intervalKey) private var linkIntervalHours = 0
+    @AppStorage(LinkSavingSettings.pausedKey) private var linkDataPaused = false
+    @AppStorage(LinkSavingSettings.bluetoothOffKey) private var linkBluetoothOff = false
+
     var body: some View {
         ScreenScaffold(title: "Live Body Console",
                        subtitle: "Current physiology, strap trust, and session controls in one working view.",
                        topBackground: liquidScaffoldSky()) {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionGap) {
                 consoleHeader
+                if activeIsWhoop, let note = linkSavingNote { linkSavingBanner(note) }
                 // Can't-connect-at-all guidance: the strap wiped its bond (firmware update / WHOOP app
                 // re-bond), so connects loop on "Peer removed pairing information". Show the re-pair steps
                 // right here instead of silently retrying. (5/MG firmware reset, 2026-06)
@@ -128,7 +133,7 @@ struct LiveView: View {
                 // which the wide layout already renders in `controls`.
                 // WHOOP only (#2305): under a ring this card named the ring over a button that ran a
                 // WHOOP scan — the #2303 reporter's Re-scan ran a full 5/MG handshake with the ring active.
-                if activeIsWhoop, !live.connected { offlineConnectCallout }
+                if activeIsWhoop, !live.connected, !linkBluetoothOff { offlineConnectCallout }
                 // The ring's own above-the-fold affordance: its link phase and a reconnect, shown until
                 // `auth OK` — the same "no link yet" slot the WHOOP callout fills.
                 if activeIsOura, ringPhase != .authenticated { ringConnectCallout }
@@ -480,6 +485,34 @@ struct LiveView: View {
             .strokeBorder(StrandPalette.statusWarning.opacity(0.5), lineWidth: 1))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Reconnect help: \(guide)")
+    }
+
+    /// Why this screen has no live heart rate, when the user's own Power saving choice is the reason.
+    private var linkSavingNote: LocalizedStringKey? {
+        if linkBluetoothOff { return "Strap Bluetooth is turned off" }
+        if model.activeWorkout != nil { return nil }
+        if linkDataPaused { return "Data transfer is paused" }
+        if linkIntervalHours > 0 { return "Live heart rate is off between syncs" }
+        return nil
+    }
+
+    private func linkSavingBanner(_ title: LocalizedStringKey) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "battery.25")
+                .foregroundStyle(StrandPalette.accent)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(StrandFont.subhead).foregroundStyle(StrandPalette.textPrimary)
+                Text("You can change this under Power saving.")
+                    .font(StrandFont.footnote).foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(NoopMetrics.space3)
+        .background(NoopPanelSurface(tint: StrandPalette.accent, cornerRadius: 18))
+        .accessibilityElement(children: .combine)
     }
 
     private func pairingHintBanner(_ hint: String) -> some View {
