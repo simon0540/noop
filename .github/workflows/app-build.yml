@@ -143,3 +143,26 @@ jobs:
           -destination 'platform=macOS'
           CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
           test
+
+  # The sync-decision logic needs neither the app nor a Mac. Run its tests on their own as well, so they
+  # still run when no macOS test host is available.
+  sync-policy-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test the sync policies standalone
+        run: |
+          PKG="$RUNNER_TEMP/policy"
+          mkdir -p "$PKG/Sources/Strand" "$PKG/Tests/StrandTests"
+          cp Strand/BLE/BackfillPolicy.swift Strand/BLE/LinkSavingPolicy.swift "$PKG/Sources/Strand/"
+          cp StrandTests/BackfillPolicyTests.swift StrandTests/LinkSavingPolicyTests.swift "$PKG/Tests/StrandTests/"
+          cat > "$PKG/Package.swift" <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "Strand", targets: [
+              .target(name: "Strand"),
+              .testTarget(name: "StrandTests", dependencies: ["Strand"]),
+          ])
+          SWIFT
+          swift --version
+          swift test --package-path "$PKG"
